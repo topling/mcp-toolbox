@@ -57,7 +57,6 @@ import (
 	_ "github.com/googleapis/mcp-toolbox/internal/sources/mysql"
 	_ "github.com/googleapis/mcp-toolbox/internal/sources/neo4j"
 	_ "github.com/googleapis/mcp-toolbox/internal/sources/oceanbase"
-	_ "github.com/googleapis/mcp-toolbox/internal/sources/oracle"
 	_ "github.com/googleapis/mcp-toolbox/internal/sources/postgres"
 	_ "github.com/googleapis/mcp-toolbox/internal/sources/redis"
 	_ "github.com/googleapis/mcp-toolbox/internal/sources/scylladb"
