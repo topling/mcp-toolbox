@@ -72,12 +72,10 @@ func (r Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.So
 		return nil, fmt.Errorf("unable to create pool: %w", err)
 	}
 
-	err = pool.PingContext(ctx)
-	if err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("unable to connect successfully: %w", err)
-	}
-
+	// Connection is lazy: sql.Open does not dial, and the first query connects.
+	// This lets a resident MCP server start before the database is configured
+	// or reachable; a failed connection surfaces as a normal tool error instead
+	// of preventing the server from starting.
 	s := &Source{
 		Config: r,
 		Pool:   pool,
