@@ -128,9 +128,24 @@ func (s *Source) RetrieveSourceVersion(ctx context.Context) (string, error) {
 	return version, nil
 }
 
+// queryer is implemented by both *sql.DB and *sql.Conn.
+type queryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
 func (s *Source) RunSQL(ctx context.Context, statement string, params []any) (any, error) {
+	return s.runSQL(ctx, s.MySQLPool(), statement, params)
+}
+
+// RunSQLOnConn runs a statement on an existing connection, so session state set
+// on that connection (for example group_concat_max_len) applies to the query.
+func (s *Source) RunSQLOnConn(ctx context.Context, conn *sql.Conn, statement string, params []any) (any, error) {
+	return s.runSQL(ctx, conn, statement, params)
+}
+
+func (s *Source) runSQL(ctx context.Context, q queryer, statement string, params []any) (any, error) {
 	statement = sqlcommenter.PrependComment(ctx, statement, SourceType, s.SQLCommenter)
-	results, err := s.MySQLPool().QueryContext(ctx, statement, params...)
+	results, err := q.QueryContext(ctx, statement, params...)
 	if err != nil {
 		return nil, fmt.Errorf("unable to execute query: %w", err)
 	}

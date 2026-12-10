@@ -19,6 +19,8 @@ import (
 	"database/sql"
 	"fmt"
 	"net/http"
+	"strconv"
+	"strings"
 
 	yaml "github.com/goccy/go-yaml"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
@@ -182,6 +184,197 @@ const listTablesStatement = `
         T.TABLE_SCHEMA, T.TABLE_NAME;
 `
 
+// listTablesStatementCompat is the pre-5.7.22 variant. JSON_ARRAYAGG was added
+// in MySQL 5.7.22, so older servers (5.7.0-5.7.21, 5.6 and earlier) use
+// GROUP_CONCAT + CAST(... AS JSON) to build the same nested JSON shape.
+// The caller sets group_concat_max_len on the same connection before running it.
+const listTablesStatementCompat = `
+    SELECT
+        T.TABLE_SCHEMA AS schema_name,
+        T.TABLE_NAME AS object_name,
+        CASE
+            WHEN @output_format = 'simple' THEN
+                JSON_OBJECT('name', T.TABLE_NAME)
+            ELSE
+                CONVERT(
+                    JSON_OBJECT(
+                        'schema_name', T.TABLE_SCHEMA,
+                        'object_name', T.TABLE_NAME,
+                        'object_type', 'TABLE',
+                        'owner', (
+                            SELECT
+                                IFNULL(U.GRANTEE, 'N/A')
+                            FROM
+                                INFORMATION_SCHEMA.SCHEMA_PRIVILEGES U
+                            WHERE
+                                U.TABLE_SCHEMA = T.TABLE_SCHEMA
+                            LIMIT 1
+                        ),
+                        'comment', IFNULL(T.TABLE_COMMENT, ''),
+                        'columns', (
+                            SELECT
+                                IFNULL(
+                                    CAST(CONCAT('[', GROUP_CONCAT(
+                                        JSON_OBJECT(
+                                            'column_name', C.COLUMN_NAME,
+                                            'data_type', C.COLUMN_TYPE,
+                                            'ordinal_position', C.ORDINAL_POSITION,
+                                            'is_not_nullable', IF(C.IS_NULLABLE = 'NO', TRUE, FALSE),
+                                            'column_default', C.COLUMN_DEFAULT,
+                                            'column_comment', IFNULL(C.COLUMN_COMMENT, '')
+                                        )
+                                        ORDER BY C.ORDINAL_POSITION SEPARATOR ','), ']') AS JSON),
+                                    JSON_ARRAY()
+                                )
+                            FROM
+                                INFORMATION_SCHEMA.COLUMNS C
+                            WHERE
+                                C.TABLE_SCHEMA = T.TABLE_SCHEMA AND C.TABLE_NAME = T.TABLE_NAME
+                        ),
+                        'constraints', (
+                            SELECT
+                                IFNULL(
+                                    CAST(CONCAT('[', GROUP_CONCAT(
+                                        JSON_OBJECT(
+                                            'constraint_name', TC.CONSTRAINT_NAME,
+                                            'constraint_type',
+                                            CASE TC.CONSTRAINT_TYPE
+                                                WHEN 'PRIMARY KEY' THEN 'PRIMARY KEY'
+                                                WHEN 'FOREIGN KEY' THEN 'FOREIGN KEY'
+                                                WHEN 'UNIQUE' THEN 'UNIQUE'
+                                                ELSE TC.CONSTRAINT_TYPE
+                                            END,
+                                            'constraint_definition', '',
+                                            'constraint_columns', (
+                                                SELECT
+                                                    IFNULL(
+                                                        CAST(CONCAT('[', GROUP_CONCAT(JSON_QUOTE(KCU.COLUMN_NAME) ORDER BY KCU.ORDINAL_POSITION SEPARATOR ','), ']') AS JSON),
+                                                        JSON_ARRAY()
+                                                    )
+                                                FROM
+                                                    INFORMATION_SCHEMA.KEY_COLUMN_USAGE KCU
+                                                WHERE
+                                                    KCU.CONSTRAINT_SCHEMA = TC.CONSTRAINT_SCHEMA
+                                                    AND KCU.CONSTRAINT_NAME = TC.CONSTRAINT_NAME
+                                                    AND KCU.TABLE_NAME = TC.TABLE_NAME
+                                            ),
+                                            'foreign_key_referenced_table', IF(TC.CONSTRAINT_TYPE = 'FOREIGN KEY', RC.REFERENCED_TABLE_NAME, NULL),
+                                            'foreign_key_referenced_columns', IF(TC.CONSTRAINT_TYPE = 'FOREIGN KEY',
+                                                (SELECT IFNULL(
+                                                    CAST(CONCAT('[', GROUP_CONCAT(JSON_QUOTE(FKCU.REFERENCED_COLUMN_NAME) ORDER BY FKCU.ORDINAL_POSITION SEPARATOR ','), ']') AS JSON),
+                                                    JSON_ARRAY())
+                                                FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE FKCU
+                                                WHERE FKCU.CONSTRAINT_SCHEMA = TC.CONSTRAINT_SCHEMA
+                                                    AND FKCU.CONSTRAINT_NAME = TC.CONSTRAINT_NAME
+                                                    AND FKCU.TABLE_NAME = TC.TABLE_NAME
+                                                    AND FKCU.REFERENCED_TABLE_NAME IS NOT NULL),
+                                                NULL
+                                            )
+                                        )
+                                        SEPARATOR ','), ']') AS JSON),
+                                    JSON_ARRAY()
+                                )
+                            FROM
+                                INFORMATION_SCHEMA.TABLE_CONSTRAINTS TC
+                            LEFT JOIN
+                                INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS RC
+                                ON TC.CONSTRAINT_SCHEMA = RC.CONSTRAINT_SCHEMA
+                                AND TC.CONSTRAINT_NAME = RC.CONSTRAINT_NAME
+                                AND TC.TABLE_NAME = RC.TABLE_NAME
+                            WHERE
+                                TC.TABLE_SCHEMA = T.TABLE_SCHEMA AND TC.TABLE_NAME = T.TABLE_NAME
+                        ),
+                        'indexes', (
+                            SELECT
+                                IFNULL(
+                                    CAST(CONCAT('[', GROUP_CONCAT(
+                                        JSON_OBJECT(
+                                            'index_name', IndexData.INDEX_NAME,
+                                            'is_unique', IF(IndexData.NON_UNIQUE = 0, TRUE, FALSE),
+                                            'is_primary', IF(IndexData.INDEX_NAME = 'PRIMARY', TRUE, FALSE),
+                                            'index_columns', IFNULL(IndexData.INDEX_COLUMNS_ARRAY, JSON_ARRAY())
+                                        )
+                                        ORDER BY IndexData.INDEX_NAME SEPARATOR ','), ']') AS JSON),
+                                    JSON_ARRAY()
+                                )
+                            FROM (
+                                SELECT
+                                    S.TABLE_SCHEMA,
+                                    S.TABLE_NAME,
+                                    S.INDEX_NAME,
+                                    MIN(S.NON_UNIQUE) AS NON_UNIQUE,
+                                    CAST(CONCAT('[', GROUP_CONCAT(JSON_QUOTE(S.COLUMN_NAME) ORDER BY S.SEQ_IN_INDEX SEPARATOR ','), ']') AS JSON) AS INDEX_COLUMNS_ARRAY
+                                FROM
+                                    INFORMATION_SCHEMA.STATISTICS S
+                                GROUP BY
+                                    S.TABLE_SCHEMA, S.TABLE_NAME, S.INDEX_NAME
+                            ) AS IndexData
+                            WHERE IndexData.TABLE_SCHEMA = T.TABLE_SCHEMA AND IndexData.TABLE_NAME = T.TABLE_NAME
+                        ),
+                        'triggers', (
+                            SELECT
+                                IFNULL(
+                                    CAST(CONCAT('[', GROUP_CONCAT(
+                                        JSON_OBJECT(
+                                            'trigger_name', TR.TRIGGER_NAME,
+                                            'trigger_definition', TR.ACTION_STATEMENT
+                                        )
+                                        ORDER BY TR.TRIGGER_NAME SEPARATOR ','), ']') AS JSON),
+                                    JSON_ARRAY()
+                                )
+                            FROM
+                                INFORMATION_SCHEMA.TRIGGERS TR
+                            WHERE
+                                TR.EVENT_OBJECT_SCHEMA = T.TABLE_SCHEMA AND TR.EVENT_OBJECT_TABLE = T.TABLE_NAME
+                        )
+                    )
+                USING utf8mb4)
+        END AS object_details
+    FROM
+        INFORMATION_SCHEMA.TABLES T
+    CROSS JOIN (SELECT @table_names := ?, @output_format := ?) AS variables
+    WHERE
+        T.TABLE_SCHEMA NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys')
+        AND (NULLIF(TRIM(@table_names), '') IS NULL OR FIND_IN_SET(T.TABLE_NAME, @table_names))
+        AND T.TABLE_TYPE = 'BASE TABLE'
+    ORDER BY
+        T.TABLE_SCHEMA, T.TABLE_NAME;
+`
+
+// needsJSONArrayAggCompat reports whether the server predates JSON_ARRAYAGG,
+// which was added in MySQL 5.7.22. MySQL 5.6 and earlier also use the
+// GROUP_CONCAT-based statement.
+func needsJSONArrayAggCompat(version string) bool {
+	v := strings.TrimSpace(version)
+	base := v
+	if i := strings.IndexAny(base, "-+"); i >= 0 {
+		base = base[:i]
+	}
+	parts := strings.Split(base, ".")
+	if len(parts) < 2 {
+		return true
+	}
+	major, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return true
+	}
+	minor, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return true
+	}
+	if major >= 8 {
+		return false
+	}
+	if major == 5 && minor == 7 {
+		patch := 0
+		if len(parts) >= 3 {
+			patch, _ = strconv.Atoi(parts[2])
+		}
+		return patch < 22
+	}
+	return true
+}
+
 func init() {
 	if !tools.Register(resourceType, newConfig) {
 		panic(fmt.Sprintf("tool type %q already registered", resourceType))
@@ -199,6 +392,8 @@ func newConfig(ctx context.Context, name string, decoder *yaml.Decoder) (tools.T
 type compatibleSource interface {
 	MySQLPool() *sql.DB
 	RunSQL(context.Context, string, []any) (any, error)
+	RunSQLOnConn(context.Context, *sql.Conn, string, []any) (any, error)
+	RetrieveSourceVersion(context.Context) (string, error)
 }
 
 type Config struct {
@@ -260,7 +455,26 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	if outputFormat != "simple" && outputFormat != "detailed" {
 		return nil, util.NewAgentError(fmt.Sprintf("invalid value for output_format: must be 'simple' or 'detailed', but got %q", outputFormat), nil)
 	}
-	resp, err := source.RunSQL(ctx, listTablesStatement, []any{tableNames, outputFormat})
+
+	version, err := source.RetrieveSourceVersion(ctx)
+	if err != nil {
+		return nil, util.NewClientServerError("failed to get mysql version", http.StatusInternalServerError, err)
+	}
+
+	var resp any
+	if needsJSONArrayAggCompat(version) {
+		conn, err := source.MySQLPool().Conn(ctx)
+		if err != nil {
+			return nil, util.NewClientServerError("failed to acquire mysql connection", http.StatusInternalServerError, err)
+		}
+		defer conn.Close()
+		if _, err := conn.ExecContext(ctx, "SET SESSION group_concat_max_len = 1048576"); err != nil {
+			return nil, util.NewClientServerError("failed to set group_concat_max_len", http.StatusInternalServerError, err)
+		}
+		resp, err = source.RunSQLOnConn(ctx, conn, listTablesStatementCompat, []any{tableNames, outputFormat})
+	} else {
+		resp, err = source.RunSQL(ctx, listTablesStatement, []any{tableNames, outputFormat})
+	}
 	if err != nil {
 		return nil, util.ProcessGeneralError(err)
 	}
